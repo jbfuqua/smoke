@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Drift</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;}
+  body{background:#030308;overflow:hidden;cursor:crosshair;font-family:monospace;}
+  canvas{position:fixed;top:0;left:0;}
+  #overlay{
+    position:fixed;inset:0;background:rgba(3,3,8,0.95);
+    display:flex;flex-direction:column;align-items:center;justify-content:center;
+    z-index:10;color:#889;font-family:monospace;transition:opacity 1.5s;
+  }
+  #overlay.hidden{opacity:0;pointer-events:none;}
+  #overlay h1{font-size:2.5rem;letter-spacing:0.4em;color:#aab;margin-bottom:0.5rem;font-weight:300;}
+  #overlay p{font-size:0.8rem;margin-bottom:2rem;color:#556;}
+  #start-btn{
+    background:none;border:1px solid #334;color:#88a;padding:0.8rem 2.5rem;
+    font-family:monospace;font-size:1rem;cursor:pointer;letter-spacing:0.15em;transition:all 0.3s;
+  }
+  #start-btn:hover{border-color:#88a;color:#ccf;box-shadow:0 0 20px rgba(120,120,255,0.15);}
+</style>
+</head>
+<body>
+<div id="overlay">
+  <h1>DRIFT</h1>
+  <p>nebula and melody</p>
+  <button id="start-btn">inhale</button>
+</div>
+<canvas id="c"></canvas>
+<script>
+const TAU=Math.PI*2;
+const CFG={
+  // cloud layers
+  LAYER_COUNT: 5,
+  FIELD_RES: 100,         // resolution of noise field (cells across width)
+  NOISE_SPEED: 0.00006,
+  MOUSE_RADIUS: 0.15,     // fraction of screen width
+  MOUSE_WARP: 0.4,
+
+  // palette cycling
+  PALETTE_DURATION: 50000,
+  PALETTE_TRANSITION: 6000,
+
+  // melody
+  BPM: 72,
+  MASTER_VOL: 0.15,
+  REVERB_TIME: 4,
+};
+
+// ─── PALETTES — electric nebula ──────────────────────────────
+const PALETTES=[
+  { name:'Electric Storm', layers:[
+    {h:260,s:100,l:50},{h:300,s:100,l:45},{h:220,s:100,l:48},
+    {h:180,s:100,l:42},{h:330,s:100,l:50}]},
+  { name:'Plasma Core', layers:[
+    {h:15,s:100,l:50},{h:340,s:100,l:45},{h:45,s:100,l:52},
+    {h:280,s:100,l:48},{h:0,s:100,l:50}]},
+  { name:'Deep Current', layers:[
+    {h:200,s:100,l:48},{h:170,s:100,l:45},{h:240,s:100,l:50},
+    {h:150,s:100,l:42},{h:210,s:100,l:52}]},
+  { name:'Neon Abyss', layers:[
+    {h:310,s:100,l:50},{h:260,s:100,l:48},{h:350,s:100,l:45},
+    {h:190,s:100,l:50},{h:280,s:100,l:52}]},
+  { name:'Solar Wind', layers:[
+    {h:40,s:100,l:52},{h:20,s:100,l:48},{h:60,s:100,l:50},
+    {h:0,s:100,l:45},{h:50,s:100,l:55}]},
+  { name:'Bioluminescence', layers:[
+    {h:160,s:100,l:48},{h:130,s:100,l:45},{h:190,s:100,l:50},
+    {h:90,s:100,l:42},{h:170,s:100,l:52}]},
+];
+let paletteIdx=0,paletteFade=0,paletteTimer=0;
+
+function lerpHSL(a,b,t){
+  let dh=b.h-a.h;if(dh>180)dh-=360;if(dh<-180)dh+=360;
+  return{h:(a.h+dh*t+360)%360, s:a.s+(b.s-a.s)*t, l:a.l+(b.l-a.l)*t};
+}
+function getLayerColor(layerIdx){
+  const cur=PALETTES[paletteIdx].layers[layerIdx];
+  if(paletteFade<0.01)return cur;
+  const nxt=PALETTES[(paletteIdx+1)%PALETTES.length].layers[layerIdx];
+  return lerpHSL(cur,nxt,paletteFade);
+}
+
+// ─── SIMPLEX NOISE (3D for smooth time animation) ────────────
+// Using 2D noise with time offset — good enough and fast
+const GRAD=[[1,1],[-1,1],[1,-1],[-1,-1],[1,0],[-1,0],[0,1],[0,-1]];
+const PERM=new Uint8Array(512);
+{const p=[];for(let i=0;i<256;i++)p[i]=i;
+for(let i=255;i>0;i--){const j=Math.floor(Math.random()*(i+1));[p[i],p[j]]=[p[j],p[i]];}
+for(let i=0;i<512;i++)PERM[i]=p[i&255];}
+function noise2D(x,y){
+  const F2=0.5*(Math.sqrt(3)-1),G2=(3-Math.sqrt(3))/6;
+  const s=(x+y)*F2,i=Math.floor(x+s),j=Math.floor(y+s);
+  const t=(i+j)*G2,x0=x-(i-t),y0=y-(j-t);
+  const[i1,j1]=x0>y0?[1,0]:[0,1];
+  const x1=x0-i1+G2,y1=y0-j1+G2,x2=x0-1+2*G2,y2=y0-1+2*G2;
+  const ii=i&255,jj=j&255;let n0=0,n1=0,n2=0;
+  let t0=0.5-x0*x0-y0*y0;if(t0>0){t0*=t0;const g=GRAD[PERM[ii+PERM[jj]]%8];n0=t0*t0*(g[0]*x0+g[1]*y0);}
+  let t1=0.5-x1*x1-y1*y1;if(t1>0){t1*=t1;const g=GRAD[PERM[ii+i1+PERM[jj+j1]]%8];n1=t1*t1*(g[0]*x1+g[1]*y1);}
+  let t2=0.5-x2*x2-y2*y2;if(t2>0){t2*=t2;const g=GRAD[PERM[ii+1+PERM[jj+1]]%8];n2=t2*t2*(g[0]*x2+g[1]*y2);}
+  return 70*(n0+n1+n2);
+}
+
+// fractal brownian motion — octaved noise for cloud-like density
+function fbm(x,y,octaves){
+  let val=0,amp=0.5,freq=1;
+  for(let i=0;i<octaves;i++){
+    val+=noise2D(x*freq,y*freq)*amp;
+    amp*=0.5;freq*=2.1;
+  }
+  return val;
+}
+
+// ─── CLOUD LAYER ─────────────────────────────────────────────
+class CloudLayer{
+  constructor(idx,total){
+    this.idx=idx;
+    this.noiseScale=0.7+idx*0.35;
+    this.speed=(0.6+idx*0.3)*(idx%2===0?1:-1);
+    this.offsetX=idx*137.5;
+    this.offsetY=idx*251.3;
+    this.octaves=2+Math.floor(idx*0.6);
+    this.alpha=0.28+idx*0.05;      // compensate for rift/filament density cuts
+    this.drift={x:0,y:0};
+
+    // rotation — each layer rotates at different speed/direction
+    this.rotSpeed=(0.007+idx*0.004)*(idx%2===0?1:-1);
+
+    this.buf=document.createElement('canvas');
+    this.bctx=this.buf.getContext('2d');
+    this.imgData=null;
+    this.resize();
+  }
+
+  resize(){
+    const aspect=window.innerWidth/window.innerHeight;
+    this.cellsX=CFG.FIELD_RES;
+    this.cellsY=Math.ceil(CFG.FIELD_RES/aspect);
+    this.buf.width=this.cellsX;
+    this.buf.height=this.cellsY;
+    this.imgData=this.bctx.createImageData(this.cellsX,this.cellsY);
+  }
+
+  render(time,mouseNX,mouseNY){
+    const t=time*CFG.NOISE_SPEED*this.speed;
+    const data=this.imgData.data;
+    const col=getLayerColor(this.idx);
+    const rgb=hslToRgb(col.h,col.s,col.l);
+    // brighter variant for hotspots
+    const rgbBright=hslToRgb(col.h,Math.min(100,col.s+10),Math.min(75,col.l+20));
+
+    // rotation angle for this frame
+    const rot=time*0.001*this.rotSpeed;
+    const cosR=Math.cos(rot),sinR=Math.sin(rot);
+
+    // mouse warp
+    const warpX=(mouseNX-0.5)*CFG.MOUSE_WARP*(this.idx+1)*0.3;
+    const warpY=(mouseNY-0.5)*CFG.MOUSE_WARP*(this.idx+1)*0.3;
+    this.drift.x+=(warpX-this.drift.x)*0.02;
+    this.drift.y+=(warpY-this.drift.y)*0.02;
+
+    // hotspot noise — slow-moving bright pockets
+    const hotT=time*0.00004*(1+this.idx*0.2);
+
+    for(let cy=0;cy<this.cellsY;cy++){
+      for(let cx=0;cx<this.cellsX;cx++){
+        // normalized coords centered at 0.5
+        const ux=cx/this.cellsX-0.5;
+        const uy=cy/this.cellsY-0.5;
+
+        // rotate sampling coordinates around center
+        const rx=ux*cosR-uy*sinR;
+        const ry=ux*sinR+uy*cosR;
+
+        const nx=(rx+0.5)*this.noiseScale+this.offsetX+t+this.drift.x;
+        const ny=(ry+0.5)*this.noiseScale+this.offsetY+t*0.7+this.drift.y;
+
+        // primary density — fbm cloud field
+        let density=fbm(nx,ny,this.octaves);
+        density=density*0.5+0.5;
+
+        // dark rifts — a separate slow noise field that carves voids
+        const riftX=nx*0.4+300+t*0.3;
+        const riftY=ny*0.4+300+t*0.2;
+        let rift=noise2D(riftX,riftY)*0.5+0.5;
+        rift=Math.pow(rift,0.6); // soften the rift edges
+        density*=0.3+rift*0.7; // rifts can cut density down to 30%
+
+        // fine filament detail — high frequency noise adds wispy structure
+        const filX=nx*3.5+500;
+        const filY=ny*3.5+500;
+        const filament=noise2D(filX,filY)*0.5+0.5;
+        density*=0.6+filament*0.5; // modulates density ±25%
+
+        // contrast curve — steeper for more dramatic light/dark separation
+        density=Math.pow(Math.max(0,density),1.6);
+
+        // moving hotspots — bright cores
+        const hotX=(cx/this.cellsX)*0.6+this.offsetX*0.1+hotT;
+        const hotY=(cy/this.cellsY)*0.6+this.offsetY*0.1+hotT*0.8;
+        let hotspot=noise2D(hotX,hotY)*0.5+0.5;
+        hotspot=Math.pow(Math.max(0,hotspot),2.5); // tighter, brighter peaks
+        const brightMix=hotspot*0.7;
+
+        // mouse proximity boost
+        const mDist=Math.sqrt((cx/this.cellsX-mouseNX)**2+(cy/this.cellsY-mouseNY)**2);
+        if(mDist<CFG.MOUSE_RADIUS){
+          density*=1+(1-mDist/CFG.MOUSE_RADIUS)*0.6;
+        }
+
+        const a=Math.min(1,density*(1+hotspot*1.2))*this.alpha*255;
+        const pidx=(cy*this.cellsX+cx)*4;
+        data[pidx]=Math.round(rgb[0]+(rgbBright[0]-rgb[0])*brightMix);
+        data[pidx+1]=Math.round(rgb[1]+(rgbBright[1]-rgb[1])*brightMix);
+        data[pidx+2]=Math.round(rgb[2]+(rgbBright[2]-rgb[2])*brightMix);
+        data[pidx+3]=a;
+      }
+    }
+    this.bctx.putImageData(this.imgData,0,0);
+  }
+}
+
+// HSL to RGB helper
+function hslToRgb(h,s,l){
+  h/=360;s/=100;l/=100;
+  let r,g,b;
+  if(s===0){r=g=b=l;}else{
+    const hue2rgb=(p,q,t)=>{
+      if(t<0)t+=1;if(t>1)t-=1;
+      if(t<1/6)return p+(q-p)*6*t;
+      if(t<1/2)return q;
+      if(t<2/3)return p+(q-p)*(2/3-t)*6;
+      return p;
+    };
+    const q=l<0.5?l*(1+s):l+s-l*s;const p=2*l-q;
+    r=hue2rgb(p,q,h+1/3);g=hue2rgb(p,q,h);b=hue2rgb(p,q,h-1/3);
+  }
+  return[Math.round(r*255),Math.round(g*255),Math.round(b*255)];
+}
+
+// ─── STAR FIELD WITH LENS ARTIFACTS ──────────────────────────
+class Star{
+  constructor(){
+    this.reset();
+    this.z=0.1+Math.random()*0.8; // spread across depth range initially
+  }
+  reset(){
+    // gaussian-ish distribution centered on screen
+    this.x=0.5+(Math.random()+Math.random()-1)*0.35;
+    this.y=0.5+(Math.random()+Math.random()-1)*0.35;
+    this.z=0.1+Math.random()*0.5;
+    this.zSpeed=0.000005+Math.random()*0.00002; // much slower z drift
+    this.vx=0;this.vy=0; // velocity for gravitational interaction
+    this.driftX=(Math.random()-0.5)*0.000008;
+    this.driftY=(Math.random()-0.5)*0.000008;
+    this.baseSize=0.6+Math.random()*2.5;
+    this.twinklePhase=Math.random()*TAU;
+    this.twinkleSpeed=0.3+Math.random()*1.2; // even slower twinkle
+    this.temp=Math.random();
+    this.mass=0.5+Math.random()*1.5; // for gravitational interaction
+
+    this.hasFlare=Math.random()<0.25;
+    this.flareAngle=Math.random()*Math.PI;
+    this.flareSpikeCount=4+Math.floor(Math.random()*3)*2;
+    this.flarePhase=Math.random()*TAU;
+    this.flareSpeed=0.08+Math.random()*0.25; // slower flare cycle
+    this.flareIntensity=0.4+Math.random()*0.6;
+  }
+  update(dt,allStars){
+    // gravitational attraction to other stars
+    for(const other of allStars){
+      if(other===this)continue;
+      const dx=other.x-this.x,dy=other.y-this.y;
+      const distSq=dx*dx+dy*dy;
+      const dist=Math.sqrt(distSq);
+      if(dist<0.01||dist>0.4)continue; // skip very close (avoid singularity) and very far
+      const force=other.mass*0.0000000004/(distSq+0.002);
+      this.vx+=dx/dist*force*dt;
+      this.vy+=dy/dist*force*dt;
+    }
+
+    this.vx+=this.driftX;
+    this.vy+=this.driftY;
+    this.vx*=0.999;
+    this.vy*=0.999;
+
+    this.x+=this.vx*dt;
+    this.y+=this.vy*dt;
+    this.z+=this.zSpeed*dt;
+
+    // stronger pull toward center region — keeps stars in frame
+    const cx=this.x-0.5, cy=this.y-0.5;
+    const edgeDist=Math.max(Math.abs(cx),Math.abs(cy)); // 0 at center, 0.5 at edge
+    if(edgeDist>0.25){
+      const pull=(edgeDist-0.25)*0.000003*dt;
+      this.vx-=cx*pull;
+      this.vy-=cy*pull;
+    }
+
+    // only reset if truly gone or too close
+    if(this.x<-0.1||this.x>1.1||this.y<-0.1||this.y>1.1||this.z>1.2)this.reset();
+  }
+  getFlareStrength(time){
+    if(!this.hasFlare)return 0;
+    const cycle=Math.sin(time*0.001*this.flareSpeed+this.flarePhase);
+    // never fully off — base level + pulsing peak
+    const raw=0.15+0.85*(cycle*0.5+0.5); // floor at 0.15
+    return Math.pow(raw,2)*this.flareIntensity;
+  }
+}
+
+function initStars(count){
+  const stars=[];
+  for(let i=0;i<count;i++)stars.push(new Star());
+  return stars;
+}
+
+function drawStar(ctx,star,time,w,h){
+  const sx=star.x*w,sy=star.y*h;
+  const zScale=0.3+star.z*2.5; // closer = bigger/brighter, wider range
+  const size=star.baseSize*zScale;
+  const twinkle=0.7+0.3*Math.sin(time*0.001*star.twinkleSpeed+star.twinklePhase);
+  const brightness=twinkle*zScale;
+  if(brightness<0.08)return;
+
+  const r=star.temp<0.3?180:star.temp<0.6?220:255;
+  const g=star.temp<0.3?200:star.temp<0.6?225:240;
+  const b=star.temp<0.3?255:star.temp<0.6?240:220;
+
+  // flare strength pulses independently per star
+  const flareStr=star.getFlareStrength(time)*brightness;
+
+  // ─── diffraction spikes — only when flare is active ───
+  if(flareStr>0.08){
+    const spikeLen=size*(6+flareStr*25);
+    const spikeAlpha=flareStr*0.2;
+    const rot=star.flareAngle+time*0.00003;
+    ctx.save();
+    ctx.globalCompositeOperation='lighter';
+    for(let i=0;i<star.flareSpikeCount;i++){
+      const angle=rot+i*Math.PI/star.flareSpikeCount*2;
+      const ex=sx+Math.cos(angle)*spikeLen;
+      const ey=sy+Math.sin(angle)*spikeLen;
+      const grad=ctx.createLinearGradient(sx,sy,ex,ey);
+      grad.addColorStop(0,`rgba(${r},${g},${b},${spikeAlpha})`);
+      grad.addColorStop(0.2,`rgba(${r},${g},${b},${spikeAlpha*0.4})`);
+      grad.addColorStop(1,`rgba(${r},${g},${b},0)`);
+      ctx.beginPath();ctx.moveTo(sx,sy);ctx.lineTo(ex,ey);
+      ctx.strokeStyle=grad;ctx.lineWidth=0.4+flareStr*1.2;ctx.stroke();
+    }
+
+    // lens halo ring — scales with flare
+    const haloR=size*3+flareStr*10;
+    const haloGrad=ctx.createRadialGradient(sx,sy,haloR*0.65,sx,sy,haloR);
+    haloGrad.addColorStop(0,`rgba(${r},${g},${b},0)`);
+    haloGrad.addColorStop(0.5,`rgba(${r},${g},${b},${spikeAlpha*0.35})`);
+    haloGrad.addColorStop(1,`rgba(${r},${g},${b},0)`);
+    ctx.beginPath();ctx.arc(sx,sy,haloR,0,TAU);
+    ctx.fillStyle=haloGrad;ctx.fill();
+
+    // chromatic aberration
+    const caOff=size*1.5+flareStr*4;
+    const caA=spikeAlpha*0.15;
+    ctx.beginPath();ctx.arc(sx-caOff*0.3,sy,haloR*0.4,0,TAU);
+    ctx.fillStyle=`rgba(100,150,255,${caA})`;ctx.fill();
+    ctx.beginPath();ctx.arc(sx+caOff*0.3,sy,haloR*0.4,0,TAU);
+    ctx.fillStyle=`rgba(255,150,100,${caA})`;ctx.fill();
+
+    ctx.restore();
+  }
+
+  // ─── star glow ───
+  ctx.save();
+  ctx.globalCompositeOperation='lighter';
+  const glowR=size*(2.5+flareStr*2);
+  const glowGrad=ctx.createRadialGradient(sx,sy,0,sx,sy,glowR);
+  glowGrad.addColorStop(0,`rgba(${r},${g},${b},${brightness*0.35})`);
+  glowGrad.addColorStop(0.25,`rgba(${r},${g},${b},${brightness*0.1})`);
+  glowGrad.addColorStop(1,`rgba(${r},${g},${b},0)`);
+  ctx.beginPath();ctx.arc(sx,sy,glowR,0,TAU);
+  ctx.fillStyle=glowGrad;ctx.fill();
+
+  // core
+  ctx.beginPath();ctx.arc(sx,sy,size*0.5,0,TAU);
+  ctx.fillStyle=`rgba(255,255,255,${brightness*0.5})`;
+  ctx.fill();
+  ctx.restore();
+}
+
+// ─── MELODY ENGINE — structured composition ─────────────────
+class MelodyEngine{
+  constructor(){
+    this.ctx=null;this.master=null;
+    this.beatLen=0;this.nextBeatTime=0;
+    this.scale=[0,2,3,5,7,8,10]; // D natural minor
+
+    // ─── SONG STRUCTURE ───
+    // sections: verse, chorus, bridge, breakdown
+    // each section has its own melody phrases, chord progression, and texture
+    this.sections=[
+      { name:'verse', chords:[[0,3,7],[8,0,3],[3,7,10],[10,2,5]],
+        phrases:[
+          [[0,4,2,0.5],[2,4,1,0.4],[3,4,1,0.35],[5,4,2,0.5],[3,4,2,0.4],[-1,0,2,0]],
+          [[7,4,2,0.45],[5,4,1,0.4],[3,4,1,0.35],[2,4,2,0.45],[0,4,4,0.5],[-1,0,2,0]],
+        ],
+        arpeggio:false, counterMelody:false, bars:4 },
+      { name:'chorus', chords:[[3,7,10],[5,8,0],[0,3,7],[10,2,5]],
+        phrases:[
+          [[5,4,2,0.6],[7,4,2,0.55],[8,4,2,0.5],[7,4,2,0.55],[5,4,3,0.6],[-1,0,1,0],[3,4,2,0.5]],
+          [[0,5,3,0.6],[10,4,1,0.5],[8,4,2,0.55],[7,4,2,0.5],[5,4,2,0.55],[3,4,2,0.5],[-1,0,2,0]],
+        ],
+        arpeggio:true, counterMelody:true, bars:4 },
+      { name:'bridge', chords:[[5,8,0],[7,10,2],[3,7,10],[8,0,3]],
+        phrases:[
+          [[3,4,3,0.45],[-1,0,1,0],[5,4,2,0.4],[7,4,2,0.45],[8,4,4,0.5],[-1,0,4,0]],
+          [[-1,0,2,0],[10,4,3,0.4],[8,4,1,0.35],[7,4,4,0.45],[-1,0,2,0],[5,4,2,0.4],[3,4,2,0.4]],
+        ],
+        arpeggio:true, counterMelody:false, bars:4 },
+      { name:'breakdown', chords:[[0,3,7],[0,3,7],[8,0,3],[8,0,3]],
+        phrases:[
+          [[-1,0,4,0],[0,4,2,0.35],[2,4,2,0.3],[-1,0,4,0],[3,4,2,0.35],[0,4,2,0.35],[-1,0,4,0]],
+        ],
+        arpeggio:false, counterMelody:false, bars:4 },
+    ];
+
+    // song form — order of sections
+    this.form=[0,0,1,0,2,1,3,0,1,1]; // verse-verse-chorus-verse-bridge-chorus-breakdown-verse-chorus-chorus
+    this.formIdx=0;
+
+    this.sectionBeat=0;   // beat within current section
+    this.phraseStep=0;
+    this.currentPhraseIdx=0;
+    this.chordStep=0;
+    this.chordBeatCounter=0;
+  }
+
+  get currentSection(){ return this.sections[this.form[this.formIdx%this.form.length]]; }
+
+  async init(){
+    this.ctx=new(window.AudioContext||window.webkitAudioContext)();
+    this.beatLen=60/CFG.BPM;
+    this.master=this.ctx.createGain();this.master.gain.value=CFG.MASTER_VOL;
+    this.comp=this.ctx.createDynamicsCompressor();
+    this.comp.threshold.value=-18;this.comp.ratio.value=6;
+    this.delayNode=this.ctx.createDelay(2);this.delayNode.delayTime.value=this.beatLen*1.5;
+    const dFB=this.ctx.createGain();dFB.gain.value=0.3;
+    const dFilt=this.ctx.createBiquadFilter();dFilt.type='lowpass';dFilt.frequency.value=1200;
+    this.convolver=this.ctx.createConvolver();this.convolver.buffer=this.createReverb();
+    const rGain=this.ctx.createGain();rGain.gain.value=0.6;
+    this.master.connect(this.comp);this.comp.connect(this.ctx.destination);
+    this.comp.connect(this.delayNode);this.delayNode.connect(dFilt);dFilt.connect(dFB);
+    dFB.connect(this.delayNode);dFilt.connect(this.ctx.destination);
+    this.comp.connect(this.convolver);this.convolver.connect(rGain);rGain.connect(this.ctx.destination);
+    this.nextBeatTime=this.ctx.currentTime+0.5;
+  }
+
+  createReverb(){
+    const rate=this.ctx.sampleRate,len=rate*CFG.REVERB_TIME;
+    const buf=this.ctx.createBuffer(2,len,rate);
+    for(let ch=0;ch<2;ch++){const d=buf.getChannelData(ch);
+      for(let i=0;i<len;i++){const t=i/len;d[i]=(Math.random()*2-1)*Math.pow(1-t,1.8)*(t<0.03?1.3:1);}}
+    return buf;
+  }
+
+  noteToFreq(deg,oct){
+    const semi=this.scale[((deg%this.scale.length)+this.scale.length)%this.scale.length];
+    return 440*Math.pow(2,(2+semi+12*(oct+1)-69)/12);
+  }
+
+  // breathy lead synth
+  playMelody(freq,dur,vel){
+    const t=this.nextBeatTime;const d=dur*this.beatLen;
+    const osc1=this.ctx.createOscillator();osc1.type='sine';osc1.frequency.value=freq;
+    const osc2=this.ctx.createOscillator();osc2.type='sine';osc2.frequency.value=freq*1.003;
+    const nLen=Math.ceil(this.ctx.sampleRate*d*1.5);
+    const nBuf=this.ctx.createBuffer(1,nLen,this.ctx.sampleRate);
+    const nd=nBuf.getChannelData(0);for(let i=0;i<nLen;i++)nd[i]=(Math.random()*2-1)*0.12;
+    const nSrc=this.ctx.createBufferSource();nSrc.buffer=nBuf;
+    const nF=this.ctx.createBiquadFilter();nF.type='bandpass';nF.frequency.value=freq*2;nF.Q.value=1;
+    const g1=this.ctx.createGain(),g2=this.ctx.createGain(),gn=this.ctx.createGain();
+    const v=vel*0.22;const atk=0.15;
+    g1.gain.setValueAtTime(0,t);g1.gain.linearRampToValueAtTime(v,t+atk);
+    g1.gain.setValueAtTime(v,t+d*0.6);g1.gain.exponentialRampToValueAtTime(0.001,t+d*1.3);
+    g2.gain.setValueAtTime(0,t);g2.gain.linearRampToValueAtTime(v*0.5,t+atk);
+    g2.gain.exponentialRampToValueAtTime(0.001,t+d*1.3);
+    gn.gain.setValueAtTime(0,t);gn.gain.linearRampToValueAtTime(v*0.25,t+atk*0.5);
+    gn.gain.exponentialRampToValueAtTime(0.001,t+d*0.8);
+    const filt=this.ctx.createBiquadFilter();filt.type='lowpass';filt.Q.value=1;
+    filt.frequency.setValueAtTime(freq*1.5,t);filt.frequency.linearRampToValueAtTime(freq*4,t+atk);
+    filt.frequency.exponentialRampToValueAtTime(freq*1.5,t+d);
+    const vib=this.ctx.createOscillator();const vibG=this.ctx.createGain();
+    vib.type='sine';vib.frequency.value=4.5;
+    vibG.gain.setValueAtTime(0,t);vibG.gain.linearRampToValueAtTime(freq*0.005,t+d*0.4);
+    vib.connect(vibG);vibG.connect(osc1.frequency);
+    osc1.connect(g1);osc2.connect(g2);nSrc.connect(nF);nF.connect(gn);
+    g1.connect(filt);g2.connect(filt);gn.connect(filt);filt.connect(this.master);
+    const end=t+d*1.5;
+    osc1.start(t);osc2.start(t);nSrc.start(t);vib.start(t);
+    osc1.stop(end);osc2.stop(end);nSrc.stop(end);vib.stop(end);
+  }
+
+  // counter-melody — higher register, quieter, sparse
+  playCounter(freq,dur,vel){
+    const t=this.nextBeatTime;const d=dur*this.beatLen;
+    const osc=this.ctx.createOscillator();osc.type='triangle';osc.frequency.value=freq;
+    const g=this.ctx.createGain();const v=vel*0.1;
+    g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(v,t+0.2);
+    g.gain.exponentialRampToValueAtTime(0.001,t+d*1.2);
+    const filt=this.ctx.createBiquadFilter();filt.type='lowpass';filt.Q.value=0.5;
+    filt.frequency.value=freq*3;
+    osc.connect(g);g.connect(filt);filt.connect(this.master);
+    osc.start(t);osc.stop(t+d*1.5);
+  }
+
+  // arpeggio — chord tones played as gentle rising/falling sequence
+  playArpeggio(chord,dur){
+    const t=this.nextBeatTime;const d=dur*this.beatLen;
+    const pattern=[0,1,2,1]; // up then back
+    const noteLen=d/pattern.length;
+    for(let i=0;i<pattern.length;i++){
+      const deg=chord[pattern[i]%chord.length];
+      const freq=this.noteToFreq(deg,4);
+      const osc=this.ctx.createOscillator();osc.type='sine';osc.frequency.value=freq;
+      const g=this.ctx.createGain();const v=0.08;
+      const nt=t+i*noteLen;
+      g.gain.setValueAtTime(0,nt);g.gain.linearRampToValueAtTime(v,nt+0.05);
+      g.gain.exponentialRampToValueAtTime(0.001,nt+noteLen*1.5);
+      osc.connect(g);g.connect(this.master);
+      osc.start(nt);osc.stop(nt+noteLen*2);
+    }
+  }
+
+  // warm pad
+  playPad(chord,dur){
+    const t=this.nextBeatTime;const d=dur*this.beatLen;
+    for(const deg of chord){
+      const freq=this.noteToFreq(deg,3);
+      const osc=this.ctx.createOscillator();osc.type='sawtooth';osc.frequency.value=freq;
+      const osc2=this.ctx.createOscillator();osc2.type='sawtooth';osc2.frequency.value=freq*0.998;
+      const g=this.ctx.createGain();
+      g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(0.055,t+1.5);
+      g.gain.setValueAtTime(0.055,t+d-2);g.gain.exponentialRampToValueAtTime(0.001,t+d+1);
+      const filt=this.ctx.createBiquadFilter();filt.type='lowpass';filt.Q.value=2;
+      filt.frequency.setValueAtTime(200,t);filt.frequency.linearRampToValueAtTime(700+Math.random()*400,t+2);
+      filt.frequency.linearRampToValueAtTime(350,t+d);
+      osc.connect(g);osc2.connect(g);g.connect(filt);filt.connect(this.master);
+      const end=t+d+1.5;osc.start(t);osc2.start(t);osc.stop(end);osc2.stop(end);
+    }
+  }
+
+  playBass(deg,dur){
+    const freq=this.noteToFreq(deg,2);const t=this.nextBeatTime;const d=dur*this.beatLen;
+    const osc=this.ctx.createOscillator();osc.type='sine';osc.frequency.value=freq;
+    const g=this.ctx.createGain();
+    g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(0.1,t+0.3);
+    g.gain.setValueAtTime(0.1,t+d*0.7);g.gain.exponentialRampToValueAtTime(0.001,t+d+0.5);
+    osc.connect(g);g.connect(this.master);osc.start(t);osc.stop(t+d+1);
+  }
+
+  update(){
+    if(!this.ctx)return;
+    while(this.nextBeatTime<this.ctx.currentTime+0.2){
+      const sec=this.currentSection;
+
+      // chord changes every 8 beats
+      if(this.chordBeatCounter===0){
+        const chord=sec.chords[this.chordStep%sec.chords.length];
+        this.playPad(chord,8);
+        this.playBass(chord[0],8);
+        if(sec.arpeggio)this.playArpeggio(chord,2);
+      }
+      // arpeggio repeats mid-bar
+      if(sec.arpeggio&&this.chordBeatCounter===4){
+        const chord=sec.chords[this.chordStep%sec.chords.length];
+        this.playArpeggio(chord,2);
+      }
+
+      // melody
+      const phrases=sec.phrases;
+      const phrase=phrases[this.currentPhraseIdx%phrases.length];
+      if(this.phraseStep<phrase.length){
+        const[deg,oct,dur,vel]=phrase[this.phraseStep];
+        if(deg>=0){
+          this.playMelody(this.noteToFreq(deg,oct),dur,vel);
+          // counter-melody: octave up, offset rhythm, only in chorus
+          if(sec.counterMelody&&Math.random()<0.5){
+            this.playCounter(this.noteToFreq(deg,oct+1),dur*0.75,vel*0.6);
+          }
+        }
+        this.nextBeatTime+=dur*this.beatLen;
+        this.chordBeatCounter+=dur;
+        this.sectionBeat+=dur;
+        this.phraseStep++;
+      }else{
+        this.phraseStep=0;
+        this.currentPhraseIdx++;
+      }
+
+      // chord advance
+      if(this.chordBeatCounter>=8){this.chordBeatCounter-=8;this.chordStep++;}
+
+      // section advance
+      if(this.sectionBeat>=sec.bars*8){
+        this.sectionBeat=0;this.formIdx++;this.phraseStep=0;
+        this.currentPhraseIdx=0;this.chordStep=0;this.chordBeatCounter=0;
+      }
+    }
+  }
+}
+
+// ─── MAIN ────────────────────────────────────────────────────
+class Drift{
+  constructor(){
+    this.canvas=document.getElementById('c');
+    this.ctx=this.canvas.getContext('2d');
+    this.melody=new MelodyEngine();
+    this.layers=[];
+    this.running=false;
+    this.mouseNX=0.5;this.mouseNY=0.5;
+
+    // bloom buffer for nebula glow bleed
+    this.bloomBuf=document.createElement('canvas');
+    this.bloomCtx=this.bloomBuf.getContext('2d');
+
+    // stars — fewer, some closer
+    this.bgStars=initStars(20);
+    this.fgStars=initStars(8);
+
+    this.resize();
+    for(let i=0;i<CFG.LAYER_COUNT;i++)
+      this.layers.push(new CloudLayer(i,CFG.LAYER_COUNT));
+
+    this.bindEvents();
+  }
+
+  resize(){
+    const dpr=window.devicePixelRatio||1;
+    const w=window.innerWidth,h=window.innerHeight;
+    this.canvas.width=w*dpr;this.canvas.height=h*dpr;
+    this.canvas.style.width=w+'px';this.canvas.style.height=h+'px';
+    this.ctx.setTransform(dpr,0,0,dpr,0,0);
+    // bloom buffer at 1/4 res
+    this.bloomBuf.width=Math.floor(w*0.25);
+    this.bloomBuf.height=Math.floor(h*0.25);
+    for(const l of this.layers)l.resize();
+  }
+
+  bindEvents(){
+    document.getElementById('start-btn').addEventListener('click',()=>this.start());
+    window.addEventListener('resize',()=>this.resize());
+    this.canvas.addEventListener('mousemove',e=>{
+      this.mouseNX=e.clientX/window.innerWidth;
+      this.mouseNY=e.clientY/window.innerHeight;
+    });
+    this.canvas.addEventListener('touchmove',e=>{
+      e.preventDefault();
+      this.mouseNX=e.touches[0].clientX/window.innerWidth;
+      this.mouseNY=e.touches[0].clientY/window.innerHeight;
+    },{passive:false});
+  }
+
+  async start(){
+    await this.melody.init();
+    document.getElementById('overlay').classList.add('hidden');
+    this.running=true;
+    requestAnimationFrame(t=>this.loop(t));
+  }
+
+  loop(time){
+    if(!this.running)return;
+    requestAnimationFrame(t=>this.loop(t));
+
+    // palette cycling
+    paletteTimer+=16.7; // approximate dt
+    if(paletteTimer>CFG.PALETTE_DURATION){
+      paletteTimer=0;paletteIdx=(paletteIdx+1)%PALETTES.length;paletteFade=0;
+    }else if(paletteTimer>CFG.PALETTE_DURATION-CFG.PALETTE_TRANSITION){
+      paletteFade=(paletteTimer-(CFG.PALETTE_DURATION-CFG.PALETTE_TRANSITION))/CFG.PALETTE_TRANSITION;
+    }else paletteFade=0;
+
+    const w=window.innerWidth,h=window.innerHeight;
+
+    // clear to deep space
+    const pal=PALETTES[paletteIdx];
+    this.ctx.fillStyle=`rgb(3,3,${8+Math.floor(paletteFade*4)})`;
+    this.ctx.fillRect(0,0,w,h);
+
+    // update stars with gravitational interaction
+    const allStars=[...this.bgStars,...this.fgStars];
+    for(const s of allStars)s.update(16.7,allStars);
+
+    // background stars
+    for(const s of this.bgStars)drawStar(this.ctx,s,time,w,h);
+
+    // render cloud layers with per-layer depth blur
+    this.ctx.imageSmoothingEnabled=true;
+    this.ctx.imageSmoothingQuality='high';
+
+    // back layers (0-2): drawn slightly blurred for atmospheric depth
+    for(let i=0;i<Math.min(3,this.layers.length);i++){
+      const layer=this.layers[i];
+      layer.render(time,this.mouseNX,this.mouseNY);
+      this.ctx.globalCompositeOperation='screen';
+      // back layers get a soft focus via scaling through a smaller buffer
+      this.ctx.filter=`blur(${2-i*0.5}px)`;
+      this.ctx.drawImage(layer.buf,0,0,layer.cellsX,layer.cellsY,0,0,w,h);
+    }
+    this.ctx.filter='none';
+
+    // mid-layer stars
+    this.ctx.globalCompositeOperation='source-over';
+    for(const s of this.fgStars){if(s.z<0.5)drawStar(this.ctx,s,time,w,h);}
+
+    // front layers (3+): sharper, more defined
+    for(let i=3;i<this.layers.length;i++){
+      const layer=this.layers[i];
+      layer.render(time,this.mouseNX,this.mouseNY);
+      this.ctx.globalCompositeOperation='screen';
+      this.ctx.drawImage(layer.buf,0,0,layer.cellsX,layer.cellsY,0,0,w,h);
+    }
+
+    // ─── nebula bloom/bleed pass ───
+    // capture current scene into bloom buffer, blur wide, composite back
+    const bw=this.bloomBuf.width,bh=this.bloomBuf.height;
+    const bctx=this.bloomCtx;
+    bctx.clearRect(0,0,bw,bh);
+    // downsample the main canvas into the bloom buffer
+    bctx.drawImage(this.canvas,0,0,this.canvas.width,this.canvas.height,0,0,bw,bh);
+
+    // draw bloom back at multiple blur radii with additive blending
+    this.ctx.globalCompositeOperation='lighter';
+    this.ctx.filter='blur(25px)';this.ctx.globalAlpha=0.25;
+    this.ctx.drawImage(this.bloomBuf,0,0,bw,bh,0,0,w,h);
+    this.ctx.filter='blur(60px)';this.ctx.globalAlpha=0.18;
+    this.ctx.drawImage(this.bloomBuf,0,0,bw,bh,0,0,w,h);
+    this.ctx.filter='blur(120px)';this.ctx.globalAlpha=0.1;
+    this.ctx.drawImage(this.bloomBuf,0,0,bw,bh,0,0,w,h);
+    this.ctx.filter='none';this.ctx.globalAlpha=1;
+
+    // foreground stars
+    this.ctx.globalCompositeOperation='source-over';
+    for(const s of this.fgStars){if(s.z>=0.5)drawStar(this.ctx,s,time,w,h);}
+
+    // vignette
+    this.ctx.globalCompositeOperation='source-over';
+    const vg=this.ctx.createRadialGradient(w/2,h/2,Math.min(w,h)*0.25,w/2,h/2,Math.max(w,h)*0.72);
+    vg.addColorStop(0,'rgba(0,0,0,0)');
+    vg.addColorStop(1,'rgba(0,0,0,0.5)');
+    this.ctx.fillStyle=vg;this.ctx.fillRect(0,0,w,h);
+
+    // melody
+    this.melody.update();
+  }
+}
+
+const app=new Drift();
+</script>
+</body>
+</html>
